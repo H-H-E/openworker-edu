@@ -1,0 +1,111 @@
+name: Forward main to develop
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: main-to-develop
+  cancel-in-progress: false
+
+jobs:
+  tests:
+    name: Relevant regression suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Backend tests
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+          pytest tests -q
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: surfaces/gui/package-lock.json
+      - name: Frontend tests and build
+        working-directory: surfaces/gui
+        run: |
+          npm ci
+          npm test
+          npm run build
+      - name: Hermetic browser tests
+        working-directory: surfaces/gui
+        env:
+          CHOKIDAR_USEPOLLING: "true"
+        run: |
+          npx playwright install --with-deps chromium
+          npm run e2e
+
+  rust:
+    name: Rust checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: STT crate tests
+        run: cargo test --locked --manifest-path stt/Cargo.toml
+      - name: Tauri shell check
+        run: cargo check --locked --manifest-path surfaces/gui/src-tauri/Cargo.toml
+
+  prepare-pr:
+    name: Prepare forward-sync PR
+    needs: [tests, rust]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Create or update main to develop PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main' '+refs/heads/develop:refs/remotes/origin/develop'
+          if git merge-base --is-ancestor origin/main origin/develop; then
+            echo "develop already contains main."
+            exit 0
+          fi
+          merge_output="$(git merge-tree --write-tree origin/develop origin/main 2>&1 || true)"
+          if grep -qi 'CONFLICT' <<<"${merge_output}"; then
+            conflict_status="unresolved conflicts detected; resolve manually before merge"
+          else
+            conflict_status="merge-tree conflict probe is clean"
+          fi
+          body="$(mktemp)"
+          cat >"${body}" <<EOF
+          ## Forward synchronization
+
+          This PR keeps active educator work current with reviewed changes already merged to \`main\`.
+
+          - Source: \`main\`
+          - Target: \`develop\`
+          - Source SHA: \`$(git rev-parse origin/main)\`
+          - Target SHA: \`$(git rev-parse origin/develop)\`
+          - Conflict status: ${conflict_status}
+
+          The relevant regression suite ran in the preceding job. Do not merge automatically; review conflicts and changes before accepting.
+          EOF
+          existing="$(gh pr list --repo "${GITHUB_REPOSITORY}" --state open --base develop --head "${GITHUB_REPOSITORY_OWNER}:main" --json number --jq '.[0].number // empty')"
+          if [[ -n "${existing}" ]]; then
+            gh pr edit "${existing}" --repo "${GITHUB_REPOSITORY}" --body-file "${body}"
+          else
+            gh pr create --repo "${GITHUB_REPOSITORY}" --base develop --head main --title "chore: forward main into develop" --body-file "${body}"
+          fi

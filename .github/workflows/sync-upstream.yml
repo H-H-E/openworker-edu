@@ -1,0 +1,120 @@
+name: Synchronize upstream mirror
+
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPOSITORY: andrewyng/openworker
+
+jobs:
+  synchronize:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out complete history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Synchronize mirror and prepare review PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git config user.name "openworker-edu upstream sync"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "https://github.com/${UPSTREAM_REPOSITORY}.git" 2>/dev/null || true
+          git fetch --no-tags upstream '+refs/heads/*:refs/remotes/upstream/*' --prune
+
+          default_branch="$(gh api "repos/${UPSTREAM_REPOSITORY}" --jq '.default_branch')"
+          upstream_ref="refs/remotes/upstream/${default_branch}"
+          upstream_sha="$(git rev-parse "${upstream_ref}")"
+          previous_sha="$(git ls-remote origin refs/heads/upstream-main | awk '{print $1}')"
+
+          if [[ -n "${previous_sha}" ]] && ! git merge-base --is-ancestor "${previous_sha}" "${upstream_ref}"; then
+            echo "ERROR: origin/upstream-main is contaminated or no longer belongs to upstream history." >&2
+            echo "mirror=${previous_sha} upstream=${upstream_sha} branch=${default_branch}" >&2
+            exit 1
+          fi
+
+          git update-ref refs/heads/upstream-main "${upstream_sha}"
+          if [[ -n "${previous_sha}" ]]; then
+            git push --force-with-lease="refs/heads/upstream-main:${previous_sha}" origin refs/heads/upstream-main:refs/heads/upstream-main
+          else
+            git push --force-with-lease="refs/heads/upstream-main:" origin refs/heads/upstream-main:refs/heads/upstream-main
+          fi
+          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main' '+refs/heads/upstream-main:refs/remotes/origin/upstream-main'
+          actual_sha="$(git rev-parse origin/upstream-main)"
+          [[ "${actual_sha}" == "${upstream_sha}" ]] || { echo "ERROR: mirror verification failed" >&2; exit 1; }
+
+          if git merge-base --is-ancestor "${upstream_ref}" origin/main; then
+            echo "upstream-main is already incorporated into main; no PR needed."
+            exit 0
+          fi
+
+          report_json="$(python scripts/fork_sync_policy.py --base origin/main --upstream "${upstream_ref}" --touchpoints FORK_TOUCHPOINTS.yml)"
+          commit_list="$(git log --format='- %h %s (%an)' origin/main.."${upstream_ref}" | head -200)"
+          changed_summary="$(git diff --stat origin/main..."${upstream_ref}")"
+          changed_count="$(git diff --name-only origin/main..."${upstream_ref}" | wc -l | tr -d ' ')"
+          conflict_status="$(python -c 'import json,sys; print("unresolved conflicts detected" if json.load(sys.stdin)["conflicts"] else "merge-tree conflict probe is clean")' <<<"${report_json}")"
+          touchpoints="$(python -c 'import json,sys; print("\\n".join(json.load(sys.stdin)["fork_touchpoints_affected"]) or "none")' <<<"${report_json}")"
+          sensitive="$(python -c 'import json,sys; print("\\n".join(json.load(sys.stdin)["security_sensitive_files"]) or "none")' <<<"${report_json}")"
+          body="$(mktemp)"
+          cat >"${body}" <<EOF
+          ## Upstream synchronization review
+
+          This PR imports upstream history into \`main\`; it is intentionally not merged by automation.
+
+          - Previous upstream mirror SHA: \`${previous_sha:-none}\`
+          - New upstream mirror SHA: \`${upstream_sha}\`
+          - Upstream default branch: \`${default_branch}\`
+          - Total files changed: ${changed_count}
+          - Test status: workflow-side checks are reported here; run the required PR checks before merge.
+          - Conflict probe: ${conflict_status}
+
+          ### Upstream commits
+          ${commit_list:-none}
+
+          ### Changed-file summary
+          \`\`\`text
+          ${changed_summary:-none}
+          \`\`\`
+
+          ### Fork touchpoints affected
+          \`\`\`text
+          ${touchpoints}
+          \`\`\`
+
+          ### Security-sensitive files affected
+          \`\`\`text
+          ${sensitive}
+          \`\`\`
+
+          ### Human review instructions
+          1. Review all shared-boundary and security-sensitive files.
+          2. Preserve upstream commit history; accept with a merge commit, not squash.
+          3. Resolve educator conflicts according to \`FORK_TOUCHPOINTS.yml\`.
+          4. Run backend, frontend, Rust, fork-safety, and education-domain checks.
+          5. Forward-sync \`main\` into \`develop\` after merge.
+          EOF
+
+          existing="$(gh pr list --repo "${GITHUB_REPOSITORY}" --state open --base main --head "${GITHUB_REPOSITORY_OWNER}:upstream-main" --json number --jq '.[0].number // empty')"
+          if [[ -n "${existing}" ]]; then
+            gh pr edit "${existing}" --repo "${GITHUB_REPOSITORY}" --body-file "${body}"
+            pr="${existing}"
+          else
+            pr="$(gh pr create --repo "${GITHUB_REPOSITORY}" --base main --head upstream-main --title "chore: synchronize upstream ${upstream_sha:0:12}" --body-file "${body}")"
+          fi
+          gh label create upstream-sync --repo "${GITHUB_REPOSITORY}" --color "1d76db" --description "Upstream mirror synchronization" 2>/dev/null || true
+          gh pr edit "${pr}" --repo "${GITHUB_REPOSITORY}" --add-label upstream-sync 2>/dev/null || true
+          gh pr edit "${pr}" --repo "${GITHUB_REPOSITORY}" --add-reviewer "${GITHUB_REPOSITORY_OWNER}" 2>/dev/null || true

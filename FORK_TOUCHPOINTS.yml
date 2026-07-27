@@ -1,0 +1,16 @@
+schema_version: 1
+upstream_repository: https://github.com/andrewyng/openworker.git
+last_synced_upstream_sha: db93d75bf634e3a855b29e00d8f5d677438cac1f
+
+# Ownership classes keep educator work at explicit boundaries.
+ownership_classes:
+  upstream_owned:
+    description: Prefer upstream behaviour; keep educator changes out when possible.
+  fork_owned:
+    description: Educator product, governance, privacy, and branding files owned by this fork.
+  shared_boundary:
+    description: Changes require manual review because upstream and the fork both depend on the boundary.
+
+# No upstream-owned or shared-boundary runtime files have been changed on the
+# foundation branch yet. Add one entry here before each such file is modified.
+touchpoints: []
