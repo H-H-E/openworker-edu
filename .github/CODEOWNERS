@@ -1,0 +1,15 @@
+# H-H-E is the current maintainer. Ownership here protects sensitive boundaries;
+# it is not a substitute for independent review.
+
+/.github/workflows/ @H-H-E
+/surfaces/gui/src-tauri/ @H-H-E
+/coworker/config.py @H-H-E
+/coworker/cloud.py @H-H-E
+/coworker/secrets.py @H-H-E
+/packaging/ @H-H-E
+/docs/legal/ @H-H-E
+/docs/privacy/ @H-H-E
+/SECURITY.md @H-H-E
+/PRIVACY.md @H-H-E
+/UPSTREAM.md @H-H-E
+/FORK_TOUCHPOINTS.yml @H-H-E
